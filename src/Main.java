@@ -105,6 +105,7 @@ public class Main extends Activity {
         current=new Tab();tabs.add(current);
         darkPages=settings.getBoolean("darkPages",true);
         adBlock=settings.getBoolean("adBlock",true);
+        downloadMode=settings.getString("downloadMode","ask");
         standalone=getIntent().getBooleanExtra("standalone",false);
         layout();openIntent(getIntent());
     }
@@ -289,18 +290,53 @@ public class Main extends Activity {
     void option(Dialog d,LinearLayout list,String s,Runnable fn){
         boolean filter=s.startsWith("AMOLED");
         boolean ad=s.startsWith("Ad blocker");
+        boolean dlMode=s.startsWith("Download mode");
         String symbol=filter?"Moon":ad||s.startsWith("AdGuard")?"Shield":s.startsWith("Userscript")||s.startsWith("Discover")||s.startsWith("Install from")||s.startsWith("Add script")?"Script":
-            s.equals("Install as app")?"App":s.equals("Downloads")?"Downloads":
-            s.equals("New tab")?"Add":s.startsWith("Share")?"Share":
-            s.startsWith("Home")?"Home":s.equals("Forward")?"Forward":s.equals("Browse Greasy Fork")?"Search":"Bookmarks";
+            s.equals("Install as app")?"App":s.startsWith("Download")||s.startsWith("Save")?"Downloads":
+            s.equals("New tab")||s.equals("Open in new tab")?"Add":s.startsWith("Share")||s.startsWith("Send to external")?"Share":
+            s.startsWith("Home")?"Home":s.equals("Forward")?"Forward":s.equals("Browse Greasy Fork")||s.startsWith("Copy")?"Search":"Bookmarks";
         LinearLayout item=row(false);item.addView(icon(symbol,blue,null),dp(44),dp(44));
         TextView t=label(s,16,ink);t.setGravity(Gravity.CENTER_VERTICAL);t.setPadding(dp(6),0,0,0);flex(item,t,52);
         if(filter||ad){
             boolean on=filter?darkPages:adBlock;
             TextView state=label(on?"On":"Off",13,on?blue:muted);
             state.setBackground(pill(on?0xff15223b:0xff202126,16));item.addView(state,dp(48),dp(28));
+        }else if(dlMode){
+            String badge=downloadModeLabel();
+            TextView state=label(badge,12,blue);
+            state.setBackground(pill(0xff15223b,16));item.addView(state,dp(72),dp(28));
         }
         click(item,s+((filter||ad)?((filter?darkPages:adBlock)?", on":", off"):""),()->{d.dismiss();fn.run();});list.addView(item,F,dp(52));
+    }
+    String downloadMode="ask";
+    String downloadModeLabel(){
+        return "builtin".equals(downloadMode)?"Built-in":"external".equals(downloadMode)?"External":"Ask";
+    }
+    void setDownloadMode(String mode){
+        downloadMode=mode;
+        settings.edit().putString("downloadMode",mode).apply();
+        Toast.makeText(this,"Downloads: "+downloadModeLabel(),0).show();
+    }
+    void downloadModeSheet(){
+        LinearLayout list=row(true);Dialog d=sheet("Download mode",list);
+        TextView hint=label("Choose how Drift handles download links.",13,muted);
+        hint.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);hint.setPadding(dp(10),0,dp(10),dp(8));
+        list.addView(hint,F,W);
+        String[] keys={"ask","builtin","external"};
+        String[] labels={"Ask every time","Always use Built-in","Always use External app"};
+        for(int i=0;i<keys.length;i++){
+            final String k=keys[i];
+            LinearLayout item=row(false);
+            item.addView(icon(k.equals("external")?"Share":"Downloads",blue,null),dp(44),dp(44));
+            TextView t=label(labels[i],16,ink);t.setGravity(Gravity.CENTER_VERTICAL);t.setPadding(dp(6),0,0,0);
+            flex(item,t,52);
+            if(k.equals(downloadMode)){
+                TextView state=label("Active",12,blue);
+                state.setBackground(pill(0xff15223b,16));item.addView(state,dp(58),dp(28));
+            }
+            click(item,labels[i],()->{d.dismiss();setDownloadMode(k);});
+            list.addView(item,F,dp(52));
+        }
     }
     void menu(){
         LinearLayout list=row(true);Dialog d=sheet("Drift",list);
@@ -309,6 +345,7 @@ public class Main extends Activity {
             try{startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));}
             catch(ActivityNotFoundException e){Toast.makeText(this,"Open Downloads in your Files app",1).show();}
         });
+        option(d,list,"Download mode",this::downloadModeSheet);
         option(d,list,"AMOLED page filter",()->{
             darkPages=!darkPages;
             settings.edit().putBoolean("darkPages",darkPages).apply();
@@ -885,10 +922,17 @@ public class Main extends Activity {
     }
     static final int DOWNLOAD_PERMISSION=41;
     Runnable pendingDownload;
-    AlertDialog downloadDialog;
+    Dialog downloadDialog;
 
+    void sendExternalDownload(Uri uri){
+        // Only share the link. Session headers stay out of the chooser.
+        Intent send=new Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT,uri.toString());
+        try{startActivity(Intent.createChooser(send,"Send to download manager"));}
+        catch(ActivityNotFoundException e){Toast.makeText(this,"No app can receive this link",1).show();}
+    }
     void offerDownload(String url,String agent,String disposition,String mime,long bytes){
-        if(isFinishing()||isDestroyed()||(downloadDialog!=null&&downloadDialog.isShowing()))return;
+        if(isFinishing()||isDestroyed())return;
         if(!valid(url)){
             Toast.makeText(this,"This file needs a direct HTTP or HTTPS download link",1).show();
             return;
@@ -896,17 +940,46 @@ public class Main extends Activity {
         Uri uri=Uri.parse(url).normalizeScheme();
         String type=mime==null?null:mime.split(";",2)[0].trim();
         String name=downloadName(URLUtil.guessFileName(url,disposition,type));
+        if("builtin".equals(downloadMode)){saveDownload(uri,name,type,agent);return;}
+        if("external".equals(downloadMode)){sendExternalDownload(uri);return;}
+        if(downloadDialog!=null&&downloadDialog.isShowing())return;
         String size=bytes>0?" · "+android.text.format.Formatter.formatFileSize(this,bytes):"";
-        downloadDialog=new AlertDialog.Builder(this).setTitle("Download file?")
-            .setMessage(name+"\n"+uri.getHost()+size)
-            .setPositiveButton("Download",(d,i)->saveDownload(uri,name,type,agent))
-            .setNeutralButton("External app",(d,i)->{
-                // Only share the link. Session headers stay out of the chooser.
-                Intent send=new Intent(Intent.ACTION_SEND).setType("text/plain")
-                    .putExtra(Intent.EXTRA_TEXT,uri.toString());
-                try{startActivity(Intent.createChooser(send,"Send to download manager"));}
-                catch(ActivityNotFoundException e){Toast.makeText(this,"No app can receive this link",1).show();}
-            }).setNegativeButton("Cancel",null).show();
+        LinearLayout list=row(true);
+        Dialog d=sheet("Download file?",list);
+        downloadDialog=d;
+        TextView info=label(name+"\n"+uri.getHost()+size,13,muted);
+        info.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        info.setPadding(dp(10),0,dp(10),dp(8));
+        info.setSingleLine(false);info.setMaxLines(3);
+        list.addView(info,F,W);
+        option(d,list,"Download (Built-in)",()->saveDownload(uri,name,type,agent));
+        option(d,list,"Send to external app",()->sendExternalDownload(uri));
+        option(d,list,"Download mode",this::downloadModeSheet);
+    }
+    void contextMenu(String url,String agent,boolean isLink){
+        if(isFinishing()||isDestroyed()||!valid(url))return;
+        Uri uri=Uri.parse(url).normalizeScheme();
+        String name=downloadName(URLUtil.guessFileName(url,null,null));
+        LinearLayout list=row(true);
+        Dialog d=sheet(isLink?"Link":"Image",list);
+        TextView info=label(uri.getHost()+(name.isEmpty()?"":"\n"+name),13,muted);
+        info.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        info.setPadding(dp(10),0,dp(10),dp(8));
+        info.setSingleLine(false);info.setMaxLines(2);
+        list.addView(info,F,W);
+        if(isLink){
+            option(d,list,"Open in new tab",()->{
+                Tab next=new Tab();tabs.add(next);current=next;navigate(uri.toString());
+            });
+        }
+        option(d,list,"Download",()->offerDownload(uri.toString(),agent,null,null,-1));
+        option(d,list,"Copy link",()->{
+            getSystemService(android.content.ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("URL",uri.toString()));
+            Toast.makeText(this,"Link copied",0).show();
+        });
+        option(d,list,"Share link",()->startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND)
+            .setType("text/plain").putExtra(Intent.EXTRA_TEXT,uri.toString()),"Share link")));
+        option(d,list,"Download mode",this::downloadModeSheet);
     }
     static String downloadName(String guessed){
         String name=guessed.replaceAll("[\\\\\\p{Cntrl}/:*?\"<>|\\u202A-\\u202E\\u2066-\\u2069]","_")
@@ -977,7 +1050,8 @@ public class Main extends Activity {
             if(kind!=WebView.HitTestResult.SRC_ANCHOR_TYPE&&kind!=WebView.HitTestResult.IMAGE_TYPE
                     &&kind!=WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE)return false;
             if(!valid(hit.getExtra()))return false;
-            offerDownload(hit.getExtra(),s.getUserAgentString(),null,null,-1);
+            boolean isLink=kind==WebView.HitTestResult.SRC_ANCHOR_TYPE||kind==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
+            contextMenu(hit.getExtra(),s.getUserAgentString(),isLink);
             return true;
         });
         web.setWebViewClient(new WebViewClient(){
