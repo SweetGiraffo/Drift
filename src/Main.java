@@ -341,10 +341,7 @@ public class Main extends Activity {
     void menu(){
         LinearLayout list=row(true);Dialog d=sheet("Drift",list);
         option(d,list,"New tab",this::newTab);
-        option(d,list,"Downloads",()->{
-            try{startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));}
-            catch(ActivityNotFoundException e){Toast.makeText(this,"Open Downloads in your Files app",1).show();}
-        });
+        option(d,list,"Downloads",this::downloadsSheet);
         option(d,list,"Download mode",this::downloadModeSheet);
         option(d,list,"AMOLED page filter",()->{
             darkPages=!darkPages;
@@ -931,16 +928,138 @@ public class Main extends Activity {
         try{startActivity(Intent.createChooser(send,"Send to download manager"));}
         catch(ActivityNotFoundException e){Toast.makeText(this,"No app can receive this link",1).show();}
     }
+    void downloadsSheet(){
+        LinearLayout list=row(true);Dialog d=sheet("Downloads",list);
+        DownloadManager dm=getSystemService(DownloadManager.class);
+        int shown=0;
+        try(android.database.Cursor c=dm!=null?dm.query(new DownloadManager.Query()):null){
+            if(c!=null){
+                int idCol=c.getColumnIndex(DownloadManager.COLUMN_ID);
+                int titleCol=c.getColumnIndex(DownloadManager.COLUMN_TITLE);
+                int statusCol=c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                int totalCol=c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                int sofarCol=c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                int mimeCol=c.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE);
+                int localCol=c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI);
+                int reasonCol=c.getColumnIndex(DownloadManager.COLUMN_REASON);
+                while(c.moveToNext()&&shown<40){
+                    shown++;
+                    final long id=idCol>=0?c.getLong(idCol):-1;
+                    String title=titleCol>=0?c.getString(titleCol):"Download";
+                    int st=statusCol>=0?c.getInt(statusCol):0;
+                    long total=totalCol>=0?c.getLong(totalCol):-1;
+                    long sofar=sofarCol>=0?c.getLong(sofarCol):0;
+                    String mime=mimeCol>=0?c.getString(mimeCol):null;
+                    String local=localCol>=0?c.getString(localCol):null;
+                    String badge=st==DownloadManager.STATUS_SUCCESSFUL?"Done":
+                        st==DownloadManager.STATUS_RUNNING?(total>0?(sofar*100/total)+"%":"Active"):
+                        st==DownloadManager.STATUS_PENDING?"Queued":
+                        st==DownloadManager.STATUS_PAUSED?"Paused":"Failed";
+                    String size=total>0?android.text.format.Formatter.formatFileSize(this,total):
+                        sofar>0?android.text.format.Formatter.formatFileSize(this,sofar):"";
+                    String sub=size.isEmpty()?badge:size+" · "+badge;
+                    if(st==DownloadManager.STATUS_FAILED&&reasonCol>=0)sub+=" ("+c.getInt(reasonCol)+")";
+                    LinearLayout line=row(false);
+                    TextView nameView=label(title==null?"Download":title,15,ink);
+                    nameView.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                    nameView.setSingleLine(true);nameView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    TextView subView=label(sub,12,st==DownloadManager.STATUS_SUCCESSFUL?blue:muted);
+                    subView.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                    LinearLayout meta=row(true);meta.setPadding(dp(8),0,dp(4),0);
+                    meta.addView(nameView,F,W);meta.addView(subView,F,W);
+                    flex(line,meta,56);
+                    final Uri openUri=local!=null?Uri.parse(local):dm.getUriForDownloadedFile(id);
+                    final String openMime=mime!=null?mime:"*/*";
+                    if(st==DownloadManager.STATUS_SUCCESSFUL){
+                        click(meta,title,()->{
+                            d.dismiss();
+                            Uri contentUri=dm.getUriForDownloadedFile(id);
+                            Intent view=new Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(contentUri!=null?contentUri:openUri,openMime)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_ACTIVITY_NEW_TASK);
+                            try{startActivity(view);}
+                            catch(ActivityNotFoundException e){Toast.makeText(this,"No app can open this file",1).show();}
+                        });
+                    }
+                    line.addView(icon("Close",muted,()->{
+                        dm.remove(id);d.dismiss();downloadsSheet();
+                    }),dp(44),dp(44));
+                    list.addView(line,F,dp(56));
+                }
+            }
+        }catch(RuntimeException e){
+            TextView err=label("Couldn’t read downloads.",14,muted);
+            err.setPadding(dp(10),dp(12),dp(10),dp(12));list.addView(err,F,W);
+        }
+        if(shown==0){
+            TextView empty=label("No downloads yet.",15,muted);
+            empty.setPadding(dp(10),dp(16),dp(10),dp(16));list.addView(empty,F,W);
+        }
+        option(d,list,"Open in Files app",()->{
+            try{startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));}
+            catch(ActivityNotFoundException e){Toast.makeText(this,"Open Downloads in your Files app",1).show();}
+        });
+    }
     void offerDownload(String url,String agent,String disposition,String mime,long bytes){
+        offerDownload(url,agent,disposition,mime,bytes,false);
+    }
+    void offerDownload(String url,String agent,String disposition,String mime,long bytes,boolean isImage){
         if(isFinishing()||isDestroyed())return;
         if(!valid(url)){
             Toast.makeText(this,"This file needs a direct HTTP or HTTPS download link",1).show();
             return;
         }
         Uri uri=Uri.parse(url).normalizeScheme();
-        String type=mime==null?null:mime.split(";",2)[0].trim();
-        String name=downloadName(URLUtil.guessFileName(url,disposition,type));
-        if("builtin".equals(downloadMode)){saveDownload(uri,name,type,agent);return;}
+        String cleanMime=cleanMimeType(mime);
+        if(cleanMime==null)cleanMime=mimeFromQuery(uri);
+        String guessed=downloadName(URLUtil.guessFileName(url,disposition,cleanMime));
+        boolean needsProbe=guessed.toLowerCase(Locale.ROOT).endsWith(".bin")&&(cleanMime==null||cleanMime.equals("application/octet-stream"));
+        if(needsProbe){
+            final String knownMime=cleanMime;
+            new Thread(()->{
+                String probedMime=knownMime;
+                String probedDisp=disposition;
+                long probedBytes=bytes;
+                HttpURLConnection conn=null;
+                try{
+                    conn=(HttpURLConnection)new URL(uri.toString()).openConnection();
+                    conn.setRequestMethod("HEAD");
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(4000);conn.setReadTimeout(4000);
+                    if(!TextUtils.isEmpty(agent))conn.setRequestProperty("User-Agent",agent);
+                    String cookies=android.webkit.CookieManager.getInstance().getCookie(uri.toString());
+                    if(!TextUtils.isEmpty(cookies))conn.setRequestProperty("Cookie",cookies);
+                    int code=conn.getResponseCode();
+                    if(code>=400){
+                        conn.disconnect();
+                        conn=(HttpURLConnection)new URL(uri.toString()).openConnection();
+                        conn.setRequestProperty("Range","bytes=0-0");
+                        conn.setInstanceFollowRedirects(true);
+                        conn.setConnectTimeout(4000);conn.setReadTimeout(4000);
+                        if(!TextUtils.isEmpty(agent))conn.setRequestProperty("User-Agent",agent);
+                        if(!TextUtils.isEmpty(cookies))conn.setRequestProperty("Cookie",cookies);
+                    }
+                    String ct=cleanMimeType(conn.getContentType());
+                    if(ct!=null&&!ct.equals("application/octet-stream"))probedMime=ct;
+                    String cd=conn.getHeaderField("Content-Disposition");
+                    if(!TextUtils.isEmpty(cd))probedDisp=cd;
+                    long cl=conn.getContentLengthLong();
+                    if(cl>0&&probedBytes<=0)probedBytes=cl;
+                }catch(Exception ignored){
+                }finally{if(conn!=null)conn.disconnect();}
+                if((probedMime==null||probedMime.equals("application/octet-stream"))&&isImage)probedMime="image/jpeg";
+                final String fMime=probedMime,fDisp=probedDisp;
+                final long fBytes=probedBytes;
+                runOnUiThread(()->showOrRunDownload(uri,agent,fDisp,fMime,fBytes));
+            }).start();
+            return;
+        }
+        showOrRunDownload(uri,agent,disposition,cleanMime,bytes);
+    }
+    void showOrRunDownload(Uri uri,String agent,String disposition,String mime,long bytes){
+        if(isFinishing()||isDestroyed())return;
+        String name=fixExtension(downloadName(URLUtil.guessFileName(uri.toString(),disposition,mime)),mime);
+        if("builtin".equals(downloadMode)){saveDownload(uri,name,mime,agent);return;}
         if("external".equals(downloadMode)){sendExternalDownload(uri);return;}
         if(downloadDialog!=null&&downloadDialog.isShowing())return;
         String size=bytes>0?" · "+android.text.format.Formatter.formatFileSize(this,bytes):"";
@@ -952,14 +1071,53 @@ public class Main extends Activity {
         info.setPadding(dp(10),0,dp(10),dp(8));
         info.setSingleLine(false);info.setMaxLines(3);
         list.addView(info,F,W);
-        option(d,list,"Download (Built-in)",()->saveDownload(uri,name,type,agent));
+        option(d,list,"Download (Built-in)",()->saveDownload(uri,name,mime,agent));
         option(d,list,"Send to external app",()->sendExternalDownload(uri));
         option(d,list,"Download mode",this::downloadModeSheet);
     }
-    void contextMenu(String url,String agent,boolean isLink){
+    static String cleanMimeType(String raw){
+        if(TextUtils.isEmpty(raw))return null;
+        String t=raw.split(";",2)[0].trim().toLowerCase(Locale.ROOT);
+        return t.isEmpty()?null:t;
+    }
+    static String mimeFromQuery(Uri uri){
+        for(String key:new String[]{"format","fm","fmt","ext","type","mime"}){
+            String v=uri.getQueryParameter(key);
+            if(TextUtils.isEmpty(v))continue;
+            v=v.trim().toLowerCase(Locale.ROOT);
+            if(v.contains("/"))return v;
+            if(v.equals("jpg")||v.equals("jpeg"))return "image/jpeg";
+            if(v.equals("png"))return "image/png";
+            if(v.equals("webp"))return "image/webp";
+            if(v.equals("gif"))return "image/gif";
+            if(v.equals("avif"))return "image/avif";
+            if(v.equals("bmp"))return "image/bmp";
+            if(v.equals("svg"))return "image/svg+xml";
+            String m=MimeTypeMap.getSingleton().getMimeTypeFromExtension(v);
+            if(m!=null)return m;
+        }
+        return null;
+    }
+    static String fixExtension(String name,String mime){
+        if(mime==null)return name;
+        String lower=name.toLowerCase(Locale.ROOT);
+        if(!lower.endsWith(".bin"))return name;
+        String ext=null;
+        if(mime.equals("image/jpeg"))ext="jpg";
+        else if(mime.equals("image/png"))ext="png";
+        else if(mime.equals("image/webp"))ext="webp";
+        else if(mime.equals("image/gif"))ext="gif";
+        else if(mime.equals("image/avif"))ext="avif";
+        else ext=MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+        if(TextUtils.isEmpty(ext)||ext.equals("bin"))return name;
+        return name.substring(0,name.length()-4)+"."+ext;
+    }
+    void contextMenu(String url,String agent,boolean isLink,boolean isImage){
         if(isFinishing()||isDestroyed()||!valid(url))return;
         Uri uri=Uri.parse(url).normalizeScheme();
-        String name=downloadName(URLUtil.guessFileName(url,null,null));
+        String guessedMime=mimeFromQuery(uri);
+        if(guessedMime==null&&isImage)guessedMime="image/jpeg";
+        String name=fixExtension(downloadName(URLUtil.guessFileName(url,null,guessedMime)),guessedMime);
         LinearLayout list=row(true);
         Dialog d=sheet(isLink?"Link":"Image",list);
         TextView info=label(uri.getHost()+(name.isEmpty()?"":"\n"+name),13,muted);
@@ -972,7 +1130,7 @@ public class Main extends Activity {
                 Tab next=new Tab();tabs.add(next);current=next;navigate(uri.toString());
             });
         }
-        option(d,list,"Download",()->offerDownload(uri.toString(),agent,null,null,-1));
+        option(d,list,"Download",()->offerDownload(uri.toString(),agent,null,null,-1,isImage));
         option(d,list,"Copy link",()->{
             getSystemService(android.content.ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("URL",uri.toString()));
             Toast.makeText(this,"Link copied",0).show();
@@ -1051,7 +1209,8 @@ public class Main extends Activity {
                     &&kind!=WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE)return false;
             if(!valid(hit.getExtra()))return false;
             boolean isLink=kind==WebView.HitTestResult.SRC_ANCHOR_TYPE||kind==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
-            contextMenu(hit.getExtra(),s.getUserAgentString(),isLink);
+            boolean isImage=kind==WebView.HitTestResult.IMAGE_TYPE||kind==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
+            contextMenu(hit.getExtra(),s.getUserAgentString(),isLink,isImage);
             return true;
         });
         web.setWebViewClient(new WebViewClient(){
