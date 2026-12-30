@@ -1,0 +1,27 @@
+# Build outputs and artifacts
+build/
+*.apk
+*.apk.idsig
+*.aab
+*.ap_
+*.dex
+*.class
+*.zip
+
+# Signing keys and local config
+*.jks
+*.keystore
+keystore.properties
+local.properties
+
+# Nested separate projects
+/DriftVault/
+/InkPad/
+/openink-inkpad/
+/PhotonCamera/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
